@@ -1,0 +1,7 @@
+# FSDP2 dependency overlay; includes the single-GPU requirements.
+-r requirements.txt
+torch>=2.6.0
+transformers>=5.12.1
+peft>=0.19.1
+accelerate>=1.14.0
+

@@ -3,6 +3,8 @@ from pathlib import Path
 from datasets import Dataset, load_dataset, load_from_disk
 from transformers import AutoTokenizer
 
+from .runtime import get_world_size
+
 
 def load_tokenizer(model_id):
     tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
@@ -95,6 +97,13 @@ def prepare_refinedweb_train_validation(
             None if validation_docs == 0 else load_from_disk(str(validation_path))
         )
         return train_dataset, validation_dataset
+
+    if get_world_size() > 1:
+        raise RuntimeError(
+            "RefinedWeb cache is missing or incomplete for distributed training. "
+            "Build the cache once in a single Python or notebook process with the "
+            "same data settings, then rerun the accelerate command."
+        )
 
     train_raw_dataset = _materialize_refinedweb_region(
         revision=revision,

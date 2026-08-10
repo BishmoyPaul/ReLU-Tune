@@ -65,7 +65,6 @@ def merge_adapter_into_model(model, adapter_path):
 def merge_stage_adapters(model, completed_stages):
     current = model
     for stage in completed_stages:
-        print(f"Merged adapter from {stage.adapter_path} into model")
         current = merge_adapter_into_model(current, stage.adapter_path)
     return current
 

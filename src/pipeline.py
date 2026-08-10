@@ -14,11 +14,20 @@ from .lora import apply_lora, get_lora_target_modules
 from .modeling import merge_stage_adapters, prepare_model_with_activation, save_merged_model, save_stage_metadata
 from .runtime import (
     enable_transformers_checkpoint_resume_compat,
+    get_distributed_backend,
+    get_distributed_type,
     get_num_devices,
     get_samples_per_step,
+    get_world_size,
+    is_fsdp2_run,
+    is_main_process,
+    main_process_first,
     save_runtime_metadata,
     set_seed,
+    set_full_state_dict_type,
     setup_logging,
+    validate_single_process_launch,
+    wait_for_everyone,
 )
 from .sparsity import measure_prefill_sparsity, save_prefill_sparsity
 from .staged_training import get_run_paths, get_stage_bounds, get_stage_paths
@@ -28,6 +37,7 @@ from .state import (
     load_run_state,
     mark_checkpoint,
     save_run_state,
+    validate_resume_state,
 )
 
 
@@ -37,9 +47,33 @@ class RunStateCheckpointCallback(TrainerCallback):
         self._state_path = state_path
 
     def on_save(self, args, state, control, **kwargs):
+        if not state.is_world_process_zero:
+            return
         checkpoint_path = Path(args.output_dir) / f"checkpoint-{state.global_step}"
         mark_checkpoint(self._state, checkpoint_path)
         save_run_state(self._state, self._state_path)
+
+
+class ReLUTuneTrainer(Trainer):
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        optimizer = self.optimizer
+        scaler = getattr(optimizer, "scaler", None)
+        fsdp_plugin = getattr(getattr(self.accelerator, "state", None), "fsdp_plugin", None)
+        if (
+            checkpoint is None
+            or scaler is None
+            or getattr(fsdp_plugin, "fsdp_version", None) != 2
+        ):
+            return super()._load_optimizer_and_scheduler(checkpoint)
+
+        # Accelerate's FSDP2 loader probes optimizer state with optimizer.step()
+        # before Transformers restores the FP16 scaler. Bypass the scaler only
+        # for that probe, then restore it for the resumed training loop.
+        optimizer.scaler = None
+        try:
+            return super()._load_optimizer_and_scheduler(checkpoint)
+        finally:
+            optimizer.scaler = scaler
 
 
 def _save_config_snapshot(config, path):
@@ -74,23 +108,37 @@ def load_config_snapshot(run_dir):
     return load_yaml(Path(run_dir) / "config_snapshot.yaml")
 
 
-def _initialize_run_state(config, run_dir):
+def _initialize_run_state(config, run_dir, fsdp2):
     run_paths = get_run_paths(run_dir)
     state_path = run_paths["state"]
-    if state_path.exists():
-        return load_run_state(state_path)
-
-    total_steps = config["training"]["total_steps"]
-    stage_size = config["training"]["stage_size"]
-    get_stage_bounds(total_steps, stage_size)
-    state = build_initial_run_state(
-        base_model=config["model_id"],
-        activation_type=config["activation"]["type"],
-        stage_size=stage_size,
-        total_steps=total_steps,
-        lora_rank=config["lora"]["r"],
+    with main_process_first():
+        if not state_path.exists():
+            total_steps = config["training"]["total_steps"]
+            stage_size = config["training"]["stage_size"]
+            get_stage_bounds(total_steps, stage_size)
+            save_run_state(
+                build_initial_run_state(
+                    base_model=config["model_id"],
+                    activation_type=config["activation"]["type"],
+                    stage_size=stage_size,
+                    total_steps=total_steps,
+                    lora_rank=config["lora"]["r"],
+                    distributed_type=get_distributed_type(),
+                    distributed_backend=get_distributed_backend(),
+                    world_size=get_world_size(),
+                    fsdp_version=2 if fsdp2 else None,
+                ),
+                state_path,
+            )
+    wait_for_everyone()
+    state = load_run_state(state_path)
+    validate_resume_state(
+        state,
+        distributed_type=get_distributed_type(),
+        distributed_backend=get_distributed_backend(),
+        world_size=get_world_size(),
+        fsdp_version=2 if fsdp2 else None,
     )
-    save_run_state(state, state_path)
     return state
 
 
@@ -148,7 +196,7 @@ def _prepare_stage_model(config, run_dir, completed_stages):
     model, layer_indices = prepare_model_with_activation(
         config["model_id"],
         config["activation"],
-        output_dir=run_dir,
+        output_dir=run_dir if is_main_process() else None,
         use_bf16=config["training"]["bf16"],
     )
     if completed_stages:
@@ -167,8 +215,24 @@ def _prepare_stage_model(config, run_dir, completed_stages):
         alpha=config["lora"]["alpha"],
         dropout=config["lora"].get("dropout", 0.0),
     )
-    save_activation_config(run_dir, config["activation"]["type"], layer_indices)
+    if is_main_process():
+        save_activation_config(run_dir, config["activation"]["type"], layer_indices)
     return model, layer_indices
+
+
+def validate_training_config(config, fsdp2):
+    training = config["training"]
+    if fsdp2 and training["total_steps"] != training["stage_size"]:
+        raise ValueError(
+            "FSDP2 currently supports one LoRA stage per run: training.total_steps "
+            "must equal training.stage_size. Ordinary single-GPU staged training "
+            "remains supported; multi-stage FSDP2 is deferred pending adapter-boundary validation."
+        )
+    if fsdp2 and training.get("gradient_checkpointing", False):
+        raise ValueError(
+            "FSDP2 uses activation checkpointing from the Accelerate config; set "
+            "training.gradient_checkpointing to false."
+        )
 
 
 def _cleanup_model_objects(*objects):
@@ -188,56 +252,66 @@ def _delete_stage_checkpoints(stage_root):
 
 
 def run_staged_training(config, run_dir):
+    validate_single_process_launch()
+    fsdp2 = is_fsdp2_run()
+    validate_training_config(config, fsdp2)
     enable_transformers_checkpoint_resume_compat()
     run_dir = Path(run_dir)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    setup_logging(run_dir)
-
     run_paths = get_run_paths(run_dir)
-    run_paths["logs"].mkdir(parents=True, exist_ok=True)
-    run_paths["eval"].mkdir(parents=True, exist_ok=True)
+    with main_process_first():
+        run_dir.mkdir(parents=True, exist_ok=True)
+        setup_logging(run_dir)
+        run_paths["logs"].mkdir(parents=True, exist_ok=True)
+        run_paths["eval"].mkdir(parents=True, exist_ok=True)
 
-    config_snapshot = run_dir / "config_snapshot.yaml"
-    if not config_snapshot.exists():
-        _save_config_snapshot(config, config_snapshot)
+        config_snapshot = run_dir / "config_snapshot.yaml"
+        if not config_snapshot.exists():
+            _save_config_snapshot(config, config_snapshot)
 
-    save_runtime_metadata(
-        run_dir / "run_metadata.json",
-        extra={
-            "model_id": config["model_id"],
-            "activation": config["activation"]["type"],
-            "total_steps": config["training"]["total_steps"],
-            "stage_size": config["training"]["stage_size"],
-        },
-    )
+        metadata_path = run_dir / "run_metadata.json"
+        if not metadata_path.exists():
+            save_runtime_metadata(
+                metadata_path,
+                extra={
+                    "model_id": config["model_id"],
+                    "activation": config["activation"]["type"],
+                    "total_steps": config["training"]["total_steps"],
+                    "stage_size": config["training"]["stage_size"],
+                    "fsdp_version": 2 if fsdp2 else None,
+                },
+            )
+    wait_for_everyone()
 
     set_seed(config.get("seed", 42))
-    state = _initialize_run_state(config, run_dir)
+    state = _initialize_run_state(config, run_dir, fsdp2)
 
-    print("=" * 70)
-    print("ReLU-Tune staged training")
-    print("=" * 70)
-    print(f"Model: {config['model_id']}")
-    print(f"Activation: {config['activation']['type']}")
-    print(f"Total steps: {config['training']['total_steps']}")
-    print(f"Stage size: {config['training']['stage_size']}")
-    print(f"Num devices: {get_num_devices()}")
-    print("=" * 70)
+    if is_main_process():
+        print("=" * 70)
+        print("ReLU-Tune staged training")
+        print("=" * 70)
+        print(f"Model: {config['model_id']}")
+        print(f"Activation: {config['activation']['type']}")
+        print(f"Total steps: {config['training']['total_steps']}")
+        print(f"Stage size: {config['training']['stage_size']}")
+        print(f"Num devices: {get_num_devices()}")
+        print("=" * 70)
 
-    tokenizer = load_tokenizer(config["model_id"])
+    with main_process_first():
+        tokenizer = load_tokenizer(config["model_id"])
     validation_config = config.get("validation", {})
     validation_enabled = validation_config.get("enabled", False)
-    train_dataset, eval_dataset = prepare_refinedweb_train_validation(
-        model_id=config["model_id"],
-        tokenizer=tokenizer,
-        train_docs=config["data"]["train_docs"],
-        validation_docs=validation_config.get("docs", 0) if validation_enabled else 0,
-        validation_skip_docs=validation_config.get("skip_docs", 0),
-        block_size=config["data"]["block_size"],
-        revision=config["data"]["revision"],
-        seed=config.get("seed", 42),
-        cache_root=config["data"]["cache_root"],
-    )
+    with main_process_first():
+        train_dataset, eval_dataset = prepare_refinedweb_train_validation(
+            model_id=config["model_id"],
+            tokenizer=tokenizer,
+            train_docs=config["data"]["train_docs"],
+            validation_docs=validation_config.get("docs", 0) if validation_enabled else 0,
+            validation_skip_docs=validation_config.get("skip_docs", 0),
+            block_size=config["data"]["block_size"],
+            revision=config["data"]["revision"],
+            seed=config.get("seed", 42),
+            cache_root=config["data"]["cache_root"],
+        )
 
     required_sequences = config["training"]["total_steps"] * get_samples_per_step(
         config["training"]["batch_size"],
@@ -253,9 +327,12 @@ def run_staged_training(config, run_dir):
         stage = state.active_stage
         stage_steps = stage.end_step - stage.start_step
         stage_paths = get_stage_paths(run_dir, stage.stage)
-        stage_paths["root"].mkdir(parents=True, exist_ok=True)
+        with main_process_first():
+            stage_paths["root"].mkdir(parents=True, exist_ok=True)
+        wait_for_everyone()
 
-        print(f"\n[Stage {stage.stage}] {stage.start_step} -> {stage.end_step}")
+        if is_main_process():
+            print(f"\n[Stage {stage.stage}] {stage.start_step} -> {stage.end_step}")
 
         stage_train_dataset = _build_stage_dataset(
             config,
@@ -263,22 +340,24 @@ def run_staged_training(config, run_dir):
             stage_start_step=stage.start_step,
             stage_end_step=stage.end_step,
         )
-        print(f"[Stage {stage.stage}] Train sequences: {len(stage_train_dataset):,}")
+        if is_main_process():
+            print(f"[Stage {stage.stage}] Train sequences: {len(stage_train_dataset):,}")
 
         model, layer_indices = _prepare_stage_model(
             config,
             run_dir,
             state.completed_stages,
         )
-        print(get_activation_summary(model))
+        if is_main_process():
+            print(get_activation_summary(model))
         training_args = _build_training_arguments(
             config,
             output_dir=stage_paths["root"],
             stage_steps=stage_steps,
         )
-        wandb_run = _maybe_init_wandb(config, stage.stage)
+        wandb_run = _maybe_init_wandb(config, stage.stage) if is_main_process() else None
         data_collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
-        trainer = Trainer(
+        trainer = ReLUTuneTrainer(
             model=model,
             args=training_args,
             train_dataset=stage_train_dataset,
@@ -288,7 +367,7 @@ def run_staged_training(config, run_dir):
         )
 
         sparsity_config = config.get("measure_sparsity", {})
-        if sparsity_config.get("enabled", False):
+        if sparsity_config.get("enabled", False) and is_main_process():
             sparsity_payload = measure_prefill_sparsity(
                 model=trainer.model,
                 tokenizer=tokenizer,
@@ -308,51 +387,75 @@ def run_staged_training(config, run_dir):
                 f"[Stage {stage.stage}] Prefill sparsity avg: "
                 f"{sparsity_payload['summary']['average_sparsity']:.2f}%"
             )
+        wait_for_everyone()
 
         resume_from_checkpoint = None
         if stage.latest_checkpoint is not None and Path(stage.latest_checkpoint).exists():
             resume_from_checkpoint = stage.latest_checkpoint
-            print(f"[Stage {stage.stage}] Resuming from {resume_from_checkpoint}")
-        else:
+            if is_main_process():
+                print(f"[Stage {stage.stage}] Resuming from {resume_from_checkpoint}")
+        elif is_main_process():
             print(f"[Stage {stage.stage}] Starting fresh")
 
         trainer.train(resume_from_checkpoint=resume_from_checkpoint)
+        wait_for_everyone()
+        if fsdp2:
+            set_full_state_dict_type(trainer)
         trainer.save_model(stage_paths["adapter"])
-        _save_stage_metrics(stage_paths["root"] / "metrics.json", trainer.state.log_history)
-        save_stage_metadata(
-            stage_paths["root"] / "stage_metadata.json",
-            {
-                "stage": stage.stage,
-                "global_start_step": stage.start_step,
-                "global_end_step": stage.end_step,
-                "stage_steps": stage_steps,
-                "activation_type": config["activation"]["type"],
-                "activation_layers": layer_indices,
-            },
-        )
-        complete_active_stage(state, stage_paths["adapter"])
-        save_run_state(state, run_paths["state"])
-        print(f"[Stage {stage.stage}] Saved adapter to {stage_paths['adapter']}")
+        wait_for_everyone()
+        if is_main_process():
+            _save_stage_metrics(stage_paths["root"] / "metrics.json", trainer.state.log_history)
+            save_stage_metadata(
+                stage_paths["root"] / "stage_metadata.json",
+                {
+                    "stage": stage.stage,
+                    "global_start_step": stage.start_step,
+                    "global_end_step": stage.end_step,
+                    "stage_steps": stage_steps,
+                    "activation_type": config["activation"]["type"],
+                    "activation_layers": layer_indices,
+                },
+            )
+            complete_active_stage(state, stage_paths["adapter"])
+            save_run_state(state, run_paths["state"])
+            print(f"[Stage {stage.stage}] Saved adapter to {stage_paths['adapter']}")
 
         if wandb_run is not None:
             wandb_run.finish()
-        _delete_stage_checkpoints(stage_paths["root"])
         _cleanup_model_objects(trainer, model)
+        del trainer, model, training_args, data_collator, stage_train_dataset, wandb_run
+        gc.collect()
+        wait_for_everyone()
+        if is_main_process():
+            _delete_stage_checkpoints(stage_paths["root"])
+        wait_for_everyone()
+        state = load_run_state(run_paths["state"])
+        validate_resume_state(
+            state,
+            distributed_type=get_distributed_type(),
+            distributed_backend=get_distributed_backend(),
+            world_size=get_world_size(),
+            fsdp_version=2 if fsdp2 else None,
+        )
 
-    print("\n[Final] Merging completed stage adapters into one dense model")
-    final_model, final_layer_indices = prepare_model_with_activation(
-        config["model_id"],
-        config["activation"],
-        output_dir=run_dir,
-        use_bf16=config["training"]["bf16"],
-    )
-    final_model = merge_stage_adapters(final_model, state.completed_stages)
-    save_merged_model(
-        final_model,
-        tokenizer,
-        run_dir / "final_merged",
-        activation_type=config["activation"]["type"],
-        layer_indices=final_layer_indices,
-    )
-    _cleanup_model_objects(final_model)
-    print(f"[Final] Saved merged model to {run_dir / 'final_merged'}")
+    if is_main_process():
+        print("\n[Final] Merging completed stage adapters into one dense model")
+        final_model, final_layer_indices = prepare_model_with_activation(
+            config["model_id"],
+            config["activation"],
+            output_dir=run_dir,
+            use_bf16=config["training"]["bf16"],
+        )
+        final_model = merge_stage_adapters(final_model, state.completed_stages)
+        save_merged_model(
+            final_model,
+            tokenizer,
+            run_dir / "final_merged",
+            activation_type=config["activation"]["type"],
+            layer_indices=final_layer_indices,
+        )
+        _cleanup_model_objects(final_model)
+        print(f"[Final] Saved merged model to {run_dir / 'final_merged'}")
+    wait_for_everyone()
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()

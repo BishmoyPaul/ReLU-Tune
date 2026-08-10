@@ -37,6 +37,8 @@ Install the required packages:
 pip install -r requirements.txt
 ```
 
+For FSDP2 multi-GPU training, install the additional tested dependency floors with `pip install -r requirements-fsdp2.txt`.
+
 `requirements.txt` is intentionally broad. If you run into environment-specific issues, see `Tested Models and Environment` below for a known-good setup. `flash-attn` is optional.
 
 Start a training run:
@@ -99,6 +101,28 @@ stage n: merge adapters 1...n-1 -> train LoRA n -> export final model
 
 This keeps intermediate artifacts smaller than repeatedly saving full dense checkpoints. If you want traditional single-stage LoRA training, you can configure the run to use a single stage.
 
+## FSDP2 multi-GPU training
+
+ReLU-Tune supports single-node multi-GPU training with FSDP2. First, build the RefinedWeb cache:
+
+```bash
+python scripts/cache_refinedweb.py \
+  --config /path/to/single_stage_config.yaml
+```
+
+Then `configs/accelerate_fsdp2.yaml` launches two processes with BF16:
+
+```bash
+accelerate launch \
+  --config_file configs/accelerate_fsdp2.yaml \
+  scripts/train_staged_lora.py \
+  --config /path/to/single_stage_config.yaml
+```
+
+FSDP2 currently supports single-stage training only, so `training.total_steps` must equal `training.stage_size` and `training.gradient_checkpointing` must be `false` for FSDP2.
+
+
+
 ## Evaluation
 
 ReLU-Tune supports three types of evaluation:
@@ -141,6 +165,7 @@ Optional outputs include evaluation results and training plots.
 
 ## Scripts
 
+- `scripts/cache_refinedweb.py`: build the RefinedWeb cache
 - `scripts/train_staged_lora.py`: start a training run
 - `scripts/resume_run.py`: resume an interrupted run
 - `scripts/merge_stage_adapters.py`: recover and re-export a staged run

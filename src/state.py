@@ -30,9 +30,23 @@ class RunState:
     lora_rank: int
     completed_stages: list[CompletedStage] = field(default_factory=list)
     active_stage: Optional[ActiveStage] = None
+    distributed_type: str = "NO"
+    distributed_backend: Optional[str] = None
+    world_size: int = 1
+    fsdp_version: Optional[int] = None
 
 
-def build_initial_run_state(base_model, activation_type, stage_size, total_steps, lora_rank):
+def build_initial_run_state(
+    base_model,
+    activation_type,
+    stage_size,
+    total_steps,
+    lora_rank,
+    distributed_type="NO",
+    distributed_backend=None,
+    world_size=1,
+    fsdp_version=None,
+):
     return RunState(
         base_model=base_model,
         activation_type=activation_type,
@@ -41,6 +55,10 @@ def build_initial_run_state(base_model, activation_type, stage_size, total_steps
         lora_rank=lora_rank,
         completed_stages=[],
         active_stage=ActiveStage(stage=1, start_step=0, end_step=stage_size, latest_checkpoint=None),
+        distributed_type=distributed_type,
+        distributed_backend=distributed_backend,
+        world_size=world_size,
+        fsdp_version=fsdp_version,
     )
 
 
@@ -69,7 +87,38 @@ def load_run_state(path):
         lora_rank=payload["lora_rank"],
         completed_stages=completed,
         active_stage=active,
+        distributed_type=payload.get("distributed_type", "NO"),
+        distributed_backend=payload.get("distributed_backend"),
+        world_size=payload.get("world_size", 1),
+        fsdp_version=payload.get("fsdp_version"),
     )
+
+
+def validate_resume_state(state, distributed_type, distributed_backend, world_size, fsdp_version):
+    if state.fsdp_version != fsdp_version:
+        raise ValueError(
+            "Resume requires the same distributed mode. "
+            f"Saved fsdp_version={state.fsdp_version}; current fsdp_version={fsdp_version}."
+        )
+    if fsdp_version != 2:
+        return
+    saved = {
+        "distributed_type": state.distributed_type,
+        "distributed_backend": state.distributed_backend,
+        "world_size": state.world_size,
+        "fsdp_version": state.fsdp_version,
+    }
+    current = {
+        "distributed_type": distributed_type,
+        "distributed_backend": distributed_backend,
+        "world_size": world_size,
+        "fsdp_version": fsdp_version,
+    }
+    if saved != current:
+        raise ValueError(
+            "FSDP2 resume requires the same backend and world size. "
+            f"Saved: {saved}; current: {current}."
+        )
 
 
 def mark_checkpoint(state, checkpoint_path):
